@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
-import { getSupabaseServerClient, hasServiceRoleKey } from "@/lib/supabase/server";
+import {
+  getSupabaseServerClient,
+  hasServiceRoleKey,
+  isSupabaseUnavailableError,
+} from "@/lib/supabase/server";
 import { sendBookingConfirmationEmail } from "@/lib/email";
 import { INITIAL_SERVICES, INITIAL_BARBERS } from "@/lib/services-data";
 import { getTodayISTDateString } from "@/lib/utils";
@@ -38,7 +42,7 @@ function recordBookingAttempt(email: string): void {
   bookingRateMap.set(email, [...times, now]);
 }
 
-// In-memory store for zero-config testing when Supabase is not yet connected
+// In-memory store for zero-config testing / fallback if Supabase is paused or unreachable
 const inMemoryBookings: any[] = [];
 
 export async function GET(request: Request) {
@@ -57,17 +61,24 @@ export async function GET(request: Request) {
     }
 
     if (supabase) {
-      const { data, error } = await supabase
-        .from("bookings")
-        .select(`
-          *,
-          service:services(name, price),
-          barber:barbers(name)
-        `)
-        .order("created_at", { ascending: false });
+      try {
+        const { data, error } = await supabase
+          .from("bookings")
+          .select(`
+            *,
+            service:services(name, price),
+            barber:barbers(name)
+          `)
+          .order("created_at", { ascending: false });
 
-      if (!error && data) {
-        return NextResponse.json({ bookings: data });
+        if (!error && data) {
+          return NextResponse.json({ bookings: data });
+        }
+        if (error && !isSupabaseUnavailableError(error)) {
+          console.warn("[Booking API GET all] Supabase error:", error.message);
+        }
+      } catch (err) {
+        console.warn("[Booking API GET all] Supabase unreachable, returning fallback store:", err);
       }
     }
     return NextResponse.json({ bookings: inMemoryBookings });
@@ -87,19 +98,26 @@ export async function GET(request: Request) {
   }
 
   if (supabase) {
-    const { data, error } = await supabase
-      .from("bookings")
-      .select("time, status")
-      .eq("barber_id", barberId)
-      .eq("date", date)
-      .neq("status", "cancelled");
+    try {
+      const { data, error } = await supabase
+        .from("bookings")
+        .select("time, status")
+        .eq("barber_id", barberId)
+        .eq("date", date)
+        .neq("status", "cancelled");
 
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 500 });
+      if (!error) {
+        const busyTimes = (data || []).map((b) => String(b.time).substring(0, 5));
+        return NextResponse.json({ busyTimes });
+      }
+
+      if (!isSupabaseUnavailableError(error)) {
+        return NextResponse.json({ error: error.message }, { status: 500 });
+      }
+      console.warn("[Booking API GET slots] Supabase unreachable, using fallback store:", error.message);
+    } catch (err) {
+      console.warn("[Booking API GET slots] Supabase exception, using fallback store:", err);
     }
-
-    const busyTimes = (data || []).map((b) => String(b.time).substring(0, 5));
-    return NextResponse.json({ busyTimes });
   }
 
   // Fallback to local memory store
@@ -129,9 +147,13 @@ export async function PATCH(request: Request) {
 
     const supabase = getSupabaseServerClient();
     if (supabase) {
-      const { error } = await supabase.from("bookings").update({ status }).eq("id", id);
-      if (error) {
-        return NextResponse.json({ error: error.message }, { status: 500 });
+      try {
+        const { error } = await supabase.from("bookings").update({ status }).eq("id", id);
+        if (error && !isSupabaseUnavailableError(error)) {
+          return NextResponse.json({ error: error.message }, { status: 500 });
+        }
+      } catch (err) {
+        console.warn("[Booking API PATCH] Supabase unreachable, updating fallback store:", err);
       }
     }
 
@@ -254,111 +276,164 @@ export async function POST(request: Request) {
     };
 
     const supabase = getSupabaseServerClient();
+    let savedToSupabase = false;
 
     if (supabase) {
-      // Check if slot is already booked
-      const { data: existing, error: checkError } = await supabase
-        .from("bookings")
-        .select("id")
-        .eq("barber_id", barber_id)
-        .eq("date", date)
-        .eq("time", normalizedTimeDB)
-        .neq("status", "cancelled")
-        .maybeSingle();
+      try {
+        // Check if slot is already booked
+        const { data: existing, error: checkError } = await supabase
+          .from("bookings")
+          .select("id")
+          .eq("barber_id", barber_id)
+          .eq("date", date)
+          .eq("time", normalizedTimeDB)
+          .neq("status", "cancelled")
+          .maybeSingle();
 
-      if (checkError) {
-        return NextResponse.json({ error: checkError.message }, { status: 500 });
+        if (checkError) {
+          if (!isSupabaseUnavailableError(checkError)) {
+            return NextResponse.json({ error: checkError.message }, { status: 500 });
+          }
+          console.warn(
+            "[Booking API POST] Supabase unreachable during slot check, falling back:",
+            checkError.message
+          );
+        } else {
+          if (existing) {
+            return NextResponse.json(
+              { error: "This time slot was just booked by another client. Please choose another slot." },
+              { status: 409 }
+            );
+          }
+
+          // Ensure service and barber rows exist in Supabase to prevent foreign key errors
+          if (hasServiceRoleKey) {
+            await supabase.from("services").upsert(
+              {
+                id: service.id,
+                name: service.name,
+                category: service.category,
+                category_label: service.categoryLabel,
+                price: service.price,
+                duration: service.duration,
+                description: service.description || "",
+                popular: Boolean(service.popular),
+                gender: service.gender,
+              },
+              { onConflict: "id" }
+            );
+
+            const { error: barberUpsertError } = await supabase.from("barbers").upsert(
+              {
+                id: barber.id,
+                name: barber.name,
+                client_type: barber.clientType,
+                image: barber.image,
+                available_days: barber.availableDays,
+              },
+              { onConflict: "id" }
+            );
+
+            // Fallback if older Supabase DB still has CHECK (client_type IN ('men', 'unisex'))
+            if (barberUpsertError && barber.clientType === "women") {
+              await supabase.from("barbers").upsert(
+                {
+                  id: barber.id,
+                  name: barber.name,
+                  client_type: "unisex",
+                  image: barber.image,
+                  available_days: barber.availableDays,
+                },
+                { onConflict: "id" }
+              );
+            }
+          }
+
+          const { data, error } = await supabase
+            .from("bookings")
+            .insert([
+              {
+                service_id,
+                barber_id,
+                customer_name,
+                customer_phone,
+                customer_email,
+                date,
+                time: normalizedTimeDB,
+                status: "confirmed",
+                notes: sanitizedNotes,
+              },
+            ])
+            .select()
+            .single();
+
+          if (error) {
+            if (error.code === "23505") {
+              return NextResponse.json(
+                { error: "This time slot was just booked by another client. Please choose another slot." },
+                { status: 409 }
+              );
+            }
+            if (error.code === "23503") {
+              return NextResponse.json(
+                {
+                  error:
+                    "Database catalog is out of sync for this service or stylist. Please run the latest supabase/seed.sql or set SUPABASE_SERVICE_ROLE_KEY.",
+                },
+                { status: 500 }
+              );
+            }
+            if (!isSupabaseUnavailableError(error)) {
+              return NextResponse.json({ error: error.message }, { status: 500 });
+            }
+            console.warn(
+              "[Booking API POST] Supabase unreachable during insert, falling back:",
+              error.message
+            );
+          } else if (data) {
+            savedToSupabase = true;
+            recordBookingAttempt(customer_email);
+
+            await sendBookingConfirmationEmail({
+              customerName: customer_name,
+              customerEmail: customer_email,
+              customerPhone: customer_phone,
+              serviceName: service.name,
+              barberName: barber.name,
+              date,
+              time: normalizedTimeShort,
+              price: service.price,
+            });
+
+            return NextResponse.json({ success: true, booking: data });
+          }
+        }
+      } catch (err: any) {
+        if (!isSupabaseUnavailableError(err)) {
+          throw err;
+        }
+        console.warn("[Booking API POST] Supabase network failure, using fallback store:", err?.message || err);
       }
+    }
 
-      if (existing) {
+    if (!savedToSupabase) {
+      // In-Memory Fallback Check
+      const exists = inMemoryBookings.some(
+        (b) =>
+          b.barber_id === barber_id &&
+          b.date === date &&
+          String(b.time).substring(0, 5) === normalizedTimeShort &&
+          b.status !== "cancelled"
+      );
+
+      if (exists) {
         return NextResponse.json(
-          { error: "This time slot was just booked by another client. Please choose another slot." },
+          { error: "This time slot is already reserved. Please select another slot." },
           { status: 409 }
         );
       }
 
-      // Ensure service and barber rows exist in Supabase to prevent foreign key errors
-      if (hasServiceRoleKey) {
-        await supabase.from("services").upsert(
-          {
-            id: service.id,
-            name: service.name,
-            category: service.category,
-            category_label: service.categoryLabel,
-            price: service.price,
-            duration: service.duration,
-            description: service.description || "",
-            popular: Boolean(service.popular),
-            gender: service.gender,
-          },
-          { onConflict: "id" }
-        );
-
-        const { error: barberUpsertError } = await supabase.from("barbers").upsert(
-          {
-            id: barber.id,
-            name: barber.name,
-            client_type: barber.clientType,
-            image: barber.image,
-            available_days: barber.availableDays,
-          },
-          { onConflict: "id" }
-        );
-
-        // Fallback if older Supabase DB still has CHECK (client_type IN ('men', 'unisex'))
-        if (barberUpsertError && barber.clientType === "women") {
-          await supabase.from("barbers").upsert(
-            {
-              id: barber.id,
-              name: barber.name,
-              client_type: "unisex",
-              image: barber.image,
-              available_days: barber.availableDays,
-            },
-            { onConflict: "id" }
-          );
-        }
-      }
-
-      const { data, error } = await supabase
-        .from("bookings")
-        .insert([
-          {
-            service_id,
-            barber_id,
-            customer_name,
-            customer_phone,
-            customer_email,
-            date,
-            time: normalizedTimeDB,
-            status: "confirmed",
-            notes: sanitizedNotes,
-          },
-        ])
-        .select()
-        .single();
-
-      if (error) {
-        // Unique constraint violation (concurrent double-booking)
-        if (error.code === "23505") {
-          return NextResponse.json(
-            { error: "This time slot was just booked by another client. Please choose another slot." },
-            { status: 409 }
-          );
-        }
-        // Foreign key violation (if seed.sql wasn't updated and no service role key)
-        if (error.code === "23503") {
-          return NextResponse.json(
-            {
-              error:
-                "Database catalog is out of sync for this service or stylist. Please run the latest supabase/seed.sql or set SUPABASE_SERVICE_ROLE_KEY.",
-            },
-            { status: 500 }
-          );
-        }
-        return NextResponse.json({ error: error.message }, { status: 500 });
-      }
-
+      inMemoryBookings.unshift(newBooking);
       recordBookingAttempt(customer_email);
 
       await sendBookingConfirmationEmail({
@@ -372,40 +447,8 @@ export async function POST(request: Request) {
         price: service.price,
       });
 
-      return NextResponse.json({ success: true, booking: data });
+      return NextResponse.json({ success: true, booking: newBooking });
     }
-
-    // In-Memory Fallback Check
-    const exists = inMemoryBookings.some(
-      (b) =>
-        b.barber_id === barber_id &&
-        b.date === date &&
-        String(b.time).substring(0, 5) === normalizedTimeShort &&
-        b.status !== "cancelled"
-    );
-
-    if (exists) {
-      return NextResponse.json(
-        { error: "This time slot is already reserved. Please select another slot." },
-        { status: 409 }
-      );
-    }
-
-    inMemoryBookings.unshift(newBooking);
-    recordBookingAttempt(customer_email);
-
-    await sendBookingConfirmationEmail({
-      customerName: customer_name,
-      customerEmail: customer_email,
-      customerPhone: customer_phone,
-      serviceName: service.name,
-      barberName: barber.name,
-      date,
-      time: normalizedTimeShort,
-      price: service.price,
-    });
-
-    return NextResponse.json({ success: true, booking: newBooking });
   } catch (err: any) {
     return NextResponse.json({ error: err.message || "Failed to process booking." }, { status: 500 });
   }

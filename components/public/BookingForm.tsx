@@ -168,7 +168,10 @@ export default function BookingForm({
         }),
       });
 
-      const result = await response.json();
+      const contentType = response.headers.get("content-type") || "";
+      const result = contentType.includes("application/json")
+        ? await response.json()
+        : { error: `Server returned status ${response.status}. Please try again.` };
 
       if (!response.ok) {
         if (response.status === 409) {
@@ -194,7 +197,12 @@ export default function BookingForm({
         // Safe fallback
       }
     } catch (err: any) {
-      setErrorMessage(err.message || "An unexpected error occurred. Please try again.");
+      const msg = String(err?.message || "");
+      if (msg.toLowerCase().includes("failed to fetch")) {
+        setErrorMessage("Unable to reach the booking server. Please check your connection and try again.");
+      } else {
+        setErrorMessage(msg || "An unexpected error occurred. Please try again.");
+      }
     } finally {
       setSubmitting(false);
     }
