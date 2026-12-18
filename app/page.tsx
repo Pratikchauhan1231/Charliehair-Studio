@@ -13,7 +13,7 @@ import { INITIAL_SERVICES, INITIAL_BARBERS, INITIAL_REVIEWS } from "@/lib/servic
 
 export default function HomePage() {
   const [selectedServiceId, setSelectedServiceId] = useState<string>("m-haircut");
-  const [selectedBarberId, setSelectedBarberId] = useState<string>("b-charlie");
+  const [selectedBarberId, setSelectedBarberId] = useState<string>(INITIAL_BARBERS[0].id);
 
   const handleSelectService = (serviceId: string) => {
     setSelectedServiceId(serviceId);
@@ -42,6 +42,7 @@ export default function HomePage() {
         services={INITIAL_SERVICES}
         barbers={INITIAL_BARBERS}
         preselectedServiceId={selectedServiceId}
+        preselectedBarberId={selectedBarberId}
       />
 
       {/* Barbers / Stylists Showcase */}

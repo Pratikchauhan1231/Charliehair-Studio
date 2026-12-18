@@ -1,12 +1,18 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { Service, Barber } from "@/types";
-import { formatINR, formatTimeDisplay, formatDateDisplay, generateDailyTimeSlots } from "@/lib/utils";
+import {
+  formatINR,
+  formatTimeDisplay,
+  formatDateDisplay,
+  generateDailyTimeSlots,
+  getTodayISTDateString,
+  getCurrentISTTimeString,
+} from "@/lib/utils";
 import confetti from "canvas-confetti";
 import {
   Calendar as CalendarIcon,
-  Clock,
   User,
   CheckCircle,
   AlertCircle,
@@ -23,18 +29,22 @@ interface BookingFormProps {
   services: Service[];
   barbers: Barber[];
   preselectedServiceId?: string;
+  preselectedBarberId?: string;
 }
 
 export default function BookingForm({
   services,
   barbers,
   preselectedServiceId,
+  preselectedBarberId,
 }: BookingFormProps) {
   const [currentStep, setCurrentStep] = useState(1);
 
   // Form State
   const [selectedServiceId, setSelectedServiceId] = useState(preselectedServiceId || "");
-  const [selectedBarberId, setSelectedBarberId] = useState(barbers[0]?.id || "");
+  const [selectedBarberId, setSelectedBarberId] = useState(
+    preselectedBarberId || barbers[0]?.id || ""
+  );
   const [selectedDate, setSelectedDate] = useState("");
   const [selectedTime, setSelectedTime] = useState("");
   const [customerName, setCustomerName] = useState("");
@@ -53,48 +63,91 @@ export default function BookingForm({
   useEffect(() => {
     if (preselectedServiceId) {
       setSelectedServiceId(preselectedServiceId);
+      setErrorMessage("");
     }
   }, [preselectedServiceId]);
 
-  // Set default date to today
+  // Update selected barber if preselected prop changes
   useEffect(() => {
-    const today = new Date().toISOString().split("T")[0];
-    setSelectedDate(today);
+    if (preselectedBarberId && barbers.some((b) => b.id === preselectedBarberId)) {
+      setSelectedBarberId(preselectedBarberId);
+      setErrorMessage("");
+    }
+  }, [preselectedBarberId, barbers]);
+
+  // Set default date in IST (use tomorrow if today's last slot 20:30 has already passed)
+  useEffect(() => {
+    const currentIST = getCurrentISTTimeString();
+    const defaultDate =
+      currentIST >= "20:30" ? getTodayISTDateString(1) : getTodayISTDateString(0);
+    setSelectedDate(defaultDate);
   }, []);
 
-  // Fetch busy slots when barber or date changes
+  // Fetch busy slots helper
+  const fetchBusySlots = useCallback(async (barberId: string, date: string) => {
+    if (!barberId || !date) return;
+    setLoadingSlots(true);
+    setBusyTimes([]);
+    try {
+      const res = await fetch(
+        `/api/bookings?barber_id=${encodeURIComponent(barberId)}&date=${encodeURIComponent(date)}`,
+        { cache: "no-store" }
+      );
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.busyTimes)) {
+        setBusyTimes(data.busyTimes);
+      }
+    } catch (err) {
+      console.error("Failed to load booked slots", err);
+    } finally {
+      setLoadingSlots(false);
+    }
+  }, []);
+
+  // Fetch busy slots whenever barber or date changes
   useEffect(() => {
     if (selectedBarberId && selectedDate) {
-      setLoadingSlots(true);
       setSelectedTime("");
-      fetch(`/api/bookings?barber_id=${selectedBarberId}&date=${selectedDate}`)
-        .then((res) => res.json())
-        .then((data) => {
-          if (data.busyTimes) {
-            setBusyTimes(data.busyTimes);
-          }
-        })
-        .catch((err) => {
-          console.error("Failed to load booked slots", err);
-        })
-        .finally(() => {
-          setLoadingSlots(false);
-        });
+      fetchBusySlots(selectedBarberId, selectedDate);
     }
-  }, [selectedBarberId, selectedDate]);
+  }, [selectedBarberId, selectedDate, fetchBusySlots]);
 
   const selectedService = services.find((s) => s.id === selectedServiceId);
   const selectedBarber = barbers.find((b) => b.id === selectedBarberId);
 
   const allSlots = generateDailyTimeSlots(9, 21, 30);
+  const todayStr = getTodayISTDateString(0);
+  const maxDateStr = getTodayISTDateString(30);
+  const currentISTTime = getCurrentISTTimeString();
+  const isSelectedDateToday = selectedDate === todayStr;
 
   // Submission handler
   const handleBookingSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage("");
 
-    if (!customerName.trim() || !customerPhone.trim() || !customerEmail.trim()) {
-      setErrorMessage("Please provide your name, phone number, and email.");
+    const trimmedName = customerName.trim();
+    const trimmedPhone = customerPhone.trim();
+    const trimmedEmail = customerEmail.trim();
+
+    if (!selectedServiceId || !selectedBarberId || !selectedDate || !selectedTime) {
+      setErrorMessage("Please complete service, stylist, date, and time selection.");
+      return;
+    }
+
+    if (trimmedName.length < 2) {
+      setErrorMessage("Please enter your full name (at least 2 characters).");
+      return;
+    }
+
+    const phoneDigits = trimmedPhone.replace(/\D/g, "");
+    if (!/^[+\d\s\-().]+$/.test(trimmedPhone) || phoneDigits.length < 7 || phoneDigits.length > 15) {
+      setErrorMessage("Please enter a valid 10-digit phone or WhatsApp number.");
+      return;
+    }
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      setErrorMessage("Please enter a valid email address.");
       return;
     }
 
@@ -106,23 +159,28 @@ export default function BookingForm({
         body: JSON.stringify({
           service_id: selectedServiceId,
           barber_id: selectedBarberId,
-          customer_name: customerName,
-          customer_phone: customerPhone,
-          customer_email: customerEmail,
+          customer_name: trimmedName,
+          customer_phone: trimmedPhone,
+          customer_email: trimmedEmail,
           date: selectedDate,
           time: selectedTime,
-          notes,
+          notes: notes.trim(),
         }),
       });
 
       const result = await response.json();
 
       if (!response.ok) {
+        if (response.status === 409) {
+          setSelectedTime("");
+          fetchBusySlots(selectedBarberId, selectedDate);
+        }
         throw new Error(result.error || "Failed to confirm booking.");
       }
 
       setConfirmedBooking(result.booking);
       setCurrentStep(5); // Confirmation screen
+      fetchBusySlots(selectedBarberId, selectedDate);
 
       // Trigger celebratory confetti
       try {
@@ -132,7 +190,7 @@ export default function BookingForm({
           origin: { y: 0.6 },
           colors: ["#C9A227", "#FAF7F2", "#DFBA4E"],
         });
-      } catch (e) {
+      } catch {
         // Safe fallback
       }
     } catch (err: any) {
@@ -141,9 +199,6 @@ export default function BookingForm({
       setSubmitting(false);
     }
   };
-
-  const todayStr = new Date().toISOString().split("T")[0];
-  const maxDateStr = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
 
   return (
     <section id="booking" className="py-24 bg-charcoal-900 relative border-t border-charcoal-800">
@@ -201,7 +256,10 @@ export default function BookingForm({
                 {services.map((service) => (
                   <div
                     key={service.id}
-                    onClick={() => setSelectedServiceId(service.id)}
+                    onClick={() => {
+                      setSelectedServiceId(service.id);
+                      setErrorMessage("");
+                    }}
                     className={`p-4 rounded-xl border cursor-pointer transition-all flex items-center justify-between ${
                       selectedServiceId === service.id
                         ? "bg-gold-500/10 border-gold-500 shadow-md shadow-gold-500/10"
@@ -231,7 +289,10 @@ export default function BookingForm({
                 <button
                   type="button"
                   disabled={!selectedServiceId}
-                  onClick={() => setCurrentStep(2)}
+                  onClick={() => {
+                    setErrorMessage("");
+                    setCurrentStep(2);
+                  }}
                   className="inline-flex items-center gap-2 bg-gold-500 hover:bg-gold-400 disabled:opacity-40 disabled:cursor-not-allowed text-charcoal-950 font-bold px-6 py-2.5 rounded-full text-xs uppercase tracking-wider transition-all"
                 >
                   Continue to Stylist
@@ -244,7 +305,7 @@ export default function BookingForm({
           {/* STEP 2: CHOOSE BARBER / STYLIST */}
           {currentStep === 2 && (
             <div className="space-y-6 animate-fade-in">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between flex-wrap gap-2">
                 <h3 className="font-serif text-xl font-bold text-offwhite flex items-center gap-2">
                   <User className="w-5 h-5 text-gold-500" />
                   Select Your Artist
@@ -258,7 +319,10 @@ export default function BookingForm({
                 {barbers.map((barber) => (
                   <div
                     key={barber.id}
-                    onClick={() => setSelectedBarberId(barber.id)}
+                    onClick={() => {
+                      setSelectedBarberId(barber.id);
+                      setErrorMessage("");
+                    }}
                     className={`p-4 rounded-xl border cursor-pointer transition-all flex items-center gap-4 ${
                       selectedBarberId === barber.id
                         ? "bg-gold-500/10 border-gold-500 shadow-md shadow-gold-500/10"
@@ -304,7 +368,10 @@ export default function BookingForm({
                 <button
                   type="button"
                   disabled={!selectedBarberId}
-                  onClick={() => setCurrentStep(3)}
+                  onClick={() => {
+                    setErrorMessage("");
+                    setCurrentStep(3);
+                  }}
                   className="inline-flex items-center gap-2 bg-gold-500 hover:bg-gold-400 disabled:opacity-40 text-charcoal-950 font-bold px-6 py-2.5 rounded-full text-xs uppercase tracking-wider transition-all"
                 >
                   Choose Date &amp; Time
@@ -335,7 +402,12 @@ export default function BookingForm({
                   min={todayStr}
                   max={maxDateStr}
                   value={selectedDate}
-                  onChange={(e) => setSelectedDate(e.target.value)}
+                  onChange={(e) => {
+                    if (e.target.value) {
+                      setSelectedDate(e.target.value);
+                      setErrorMessage("");
+                    }
+                  }}
                   className="w-full bg-charcoal-850 border border-charcoal-700 rounded-lg px-4 py-2.5 text-sm text-offwhite focus:border-gold-500 focus:outline-none"
                 />
               </div>
@@ -357,16 +429,21 @@ export default function BookingForm({
                 <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5 max-h-60 overflow-y-auto pr-1">
                   {allSlots.map((slot) => {
                     const isBooked = busyTimes.includes(slot);
+                    const isPastToday = isSelectedDateToday && slot <= currentISTTime;
+                    const isDisabled = isBooked || isPastToday;
                     const isSelected = selectedTime === slot;
 
                     return (
                       <button
                         key={slot}
                         type="button"
-                        disabled={isBooked}
-                        onClick={() => setSelectedTime(slot)}
+                        disabled={isDisabled}
+                        onClick={() => {
+                          setSelectedTime(slot);
+                          setErrorMessage("");
+                        }}
                         className={`py-2 px-1 text-center rounded-lg text-xs font-medium transition-all ${
-                          isBooked
+                          isDisabled
                             ? "bg-charcoal-800/40 text-charcoal-600 line-through cursor-not-allowed border border-charcoal-800"
                             : isSelected
                             ? "bg-gold-500 text-charcoal-950 font-bold shadow-md shadow-gold-500/20"
@@ -378,9 +455,15 @@ export default function BookingForm({
                     );
                   })}
                 </div>
-                <p className="text-[11px] text-muted mt-2">
-                  * Strikethrough slots are already occupied to prevent double-booking.
-                </p>
+                {isSelectedDateToday && allSlots.every((slot) => busyTimes.includes(slot) || slot <= currentISTTime) ? (
+                  <p className="text-xs text-gold-400 mt-3">
+                    No remaining slots today — please select tomorrow&apos;s date above to see all open slots.
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-muted mt-2">
+                    * Strikethrough slots are already occupied or passed to prevent double-booking.
+                  </p>
+                )}
               </div>
 
               <div className="flex items-center justify-between pt-4 border-t border-charcoal-750">
@@ -395,7 +478,10 @@ export default function BookingForm({
                 <button
                   type="button"
                   disabled={!selectedTime}
-                  onClick={() => setCurrentStep(4)}
+                  onClick={() => {
+                    setErrorMessage("");
+                    setCurrentStep(4);
+                  }}
                   className="inline-flex items-center gap-2 bg-gold-500 hover:bg-gold-400 disabled:opacity-40 text-charcoal-950 font-bold px-6 py-2.5 rounded-full text-xs uppercase tracking-wider transition-all"
                 >
                   Enter Your Details
@@ -445,6 +531,8 @@ export default function BookingForm({
                   <input
                     type="text"
                     required
+                    minLength={2}
+                    maxLength={100}
                     placeholder="e.g. Rahul Sharma"
                     value={customerName}
                     onChange={(e) => setCustomerName(e.target.value)}
@@ -492,6 +580,7 @@ export default function BookingForm({
                   </label>
                   <textarea
                     rows={2}
+                    maxLength={500}
                     placeholder="e.g. Skin fade with textured top, or allergy notes..."
                     value={notes}
                     onChange={(e) => setNotes(e.target.value)}

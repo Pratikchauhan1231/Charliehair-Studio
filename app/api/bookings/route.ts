@@ -1,32 +1,44 @@
 import { NextResponse } from "next/server";
-import { getSupabaseBrowserClient } from "@/lib/supabase/client";
+import { getSupabaseServerClient, hasServiceRoleKey } from "@/lib/supabase/server";
 import { sendBookingConfirmationEmail } from "@/lib/email";
 import { INITIAL_SERVICES, INITIAL_BARBERS } from "@/lib/services-data";
+import { getTodayISTDateString } from "@/lib/utils";
 
-// ─── Security Constants ───────────────────────────────────────────────────────
+export const dynamic = "force-dynamic";
+
+// ─── Security & Validation Constants ──────────────────────────────────────────
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const PHONE_REGEX = /^[+\d\s\-()\\.]{7,20}$/;
+const PHONE_ALLOWED_CHARS = /^[+\d\s\-().]+$/;
+const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const TIME_REGEX = /^([01]\d|2[0-3]):([0-5]\d)(:[0-5]\d)?$/;
+
 const VALID_BARBER_IDS = INITIAL_BARBERS.map((b) => b.id);
-const VALID_STATUSES = ["confirmed", "cancelled", "pending"];
+const VALID_STATUSES = ["confirmed", "cancelled", "completed", "pending"];
 const ADMIN_SECRET = process.env.ADMIN_SECRET || "charlie-admin-2024";
 
-// Working hours: 10:00 AM – 8:00 PM
-const OPEN_HOUR = 10;
-const CLOSE_HOUR = 20;
+// Working hours: 9:00 AM – 9:00 PM (slots 09:00 through 20:30)
+const OPEN_HOUR = 9;
+const CLOSE_HOUR = 21;
 
 // Simple in-memory rate limiter: email → timestamps[]
 const bookingRateMap = new Map<string, number[]>();
 
-function checkRateLimit(email: string): boolean {
+function isRateLimited(email: string): boolean {
   const now = Date.now();
   const ONE_HOUR = 60 * 60 * 1000;
   const times = (bookingRateMap.get(email) || []).filter((t) => now - t < ONE_HOUR);
-  if (times.length >= 3) return false; // blocked
-  bookingRateMap.set(email, [...times, now]);
-  return true;
+  bookingRateMap.set(email, times);
+  return times.length >= 10;
 }
 
-// In-memory store for instant zero-config testing if Supabase is not yet connected
+function recordBookingAttempt(email: string): void {
+  const now = Date.now();
+  const ONE_HOUR = 60 * 60 * 1000;
+  const times = (bookingRateMap.get(email) || []).filter((t) => now - t < ONE_HOUR);
+  bookingRateMap.set(email, [...times, now]);
+}
+
+// In-memory store for zero-config testing when Supabase is not yet connected
 const inMemoryBookings: any[] = [];
 
 export async function GET(request: Request) {
@@ -35,18 +47,15 @@ export async function GET(request: Request) {
   const date = searchParams.get("date");
   const fetchAll = searchParams.get("all") === "true";
 
+  const supabase = getSupabaseServerClient();
+
   // ── Admin-only: require secret header when fetching all bookings
-  if (fetchAll) {
+  if (fetchAll || (!barberId && !date)) {
     const secret = request.headers.get("x-admin-secret");
     if (secret !== ADMIN_SECRET) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
-  }
 
-  const supabase = getSupabaseBrowserClient();
-
-  // If requesting all bookings for Admin Dashboard
-  if (fetchAll || (!barberId && !date)) {
     if (supabase) {
       const { data, error } = await supabase
         .from("bookings")
@@ -69,9 +78,12 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "barber_id and date are required" }, { status: 400 });
   }
 
-  // Validate barber_id is a known ID
   if (!VALID_BARBER_IDS.includes(barberId)) {
     return NextResponse.json({ error: "Invalid barber." }, { status: 400 });
+  }
+
+  if (!DATE_REGEX.test(date)) {
+    return NextResponse.json({ error: "Invalid date format." }, { status: 400 });
   }
 
   if (supabase) {
@@ -86,14 +98,14 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: error.message }, { status: 500 });
     }
 
-    const busyTimes = (data || []).map((b) => b.time.substring(0, 5));
+    const busyTimes = (data || []).map((b) => String(b.time).substring(0, 5));
     return NextResponse.json({ busyTimes });
   }
 
   // Fallback to local memory store
   const busyTimes = inMemoryBookings
     .filter((b) => b.barber_id === barberId && b.date === date && b.status !== "cancelled")
-    .map((b) => b.time.substring(0, 5));
+    .map((b) => String(b.time).substring(0, 5));
 
   return NextResponse.json({ busyTimes });
 }
@@ -111,14 +123,16 @@ export async function PATCH(request: Request) {
       return NextResponse.json({ error: "id and status are required" }, { status: 400 });
     }
 
-    // Validate status is one of the allowed values
     if (!VALID_STATUSES.includes(status)) {
       return NextResponse.json({ error: "Invalid status value." }, { status: 400 });
     }
 
-    const supabase = getSupabaseBrowserClient();
+    const supabase = getSupabaseServerClient();
     if (supabase) {
-      await supabase.from("bookings").update({ status }).eq("id", id);
+      const { error } = await supabase.from("bookings").update({ status }).eq("id", id);
+      if (error) {
+        return NextResponse.json({ error: error.message }, { status: 500 });
+      }
     }
 
     const localItem = inMemoryBookings.find((b) => b.id === id);
@@ -135,16 +149,15 @@ export async function PATCH(request: Request) {
 export async function POST(request: Request) {
   try {
     const body = await request.json();
-    const {
-      service_id,
-      barber_id,
-      customer_name,
-      customer_phone,
-      customer_email,
-      date,
-      time,
-      notes,
-    } = body;
+
+    const service_id = typeof body.service_id === "string" ? body.service_id.trim() : "";
+    const barber_id = typeof body.barber_id === "string" ? body.barber_id.trim() : "";
+    const customer_name = typeof body.customer_name === "string" ? body.customer_name.trim() : "";
+    const customer_phone = typeof body.customer_phone === "string" ? body.customer_phone.trim() : "";
+    const customer_email = typeof body.customer_email === "string" ? body.customer_email.trim().toLowerCase() : "";
+    const date = typeof body.date === "string" ? body.date.trim() : "";
+    const time = typeof body.time === "string" ? body.time.trim() : "";
+    const notes = typeof body.notes === "string" ? body.notes : "";
 
     // ── 1. Required fields check
     if (
@@ -157,31 +170,31 @@ export async function POST(request: Request) {
       !time
     ) {
       return NextResponse.json(
-        { error: "Please fill in all required booking fields." },
+        { error: "Please fill in all required booking fields (service, stylist, date, time, and contact info)." },
         { status: 400 }
       );
     }
 
     // ── 2. Field length & format validation
-    if (typeof customer_name !== "string" || customer_name.trim().length < 2 || customer_name.length > 100) {
+    if (customer_name.length < 2 || customer_name.length > 100) {
       return NextResponse.json({ error: "Please enter a valid name (2–100 characters)." }, { status: 400 });
     }
 
-    if (typeof customer_phone !== "string" || !PHONE_REGEX.test(customer_phone)) {
-      return NextResponse.json({ error: "Please enter a valid phone number (7–20 digits)." }, { status: 400 });
+    const phoneDigits = customer_phone.replace(/\D/g, "");
+    if (!PHONE_ALLOWED_CHARS.test(customer_phone) || phoneDigits.length < 7 || phoneDigits.length > 15) {
+      return NextResponse.json({ error: "Please enter a valid phone number (7–15 digits)." }, { status: 400 });
     }
 
-    if (typeof customer_email !== "string" || !EMAIL_REGEX.test(customer_email) || customer_email.length > 254) {
+    if (!EMAIL_REGEX.test(customer_email) || customer_email.length > 254) {
       return NextResponse.json({ error: "Please enter a valid email address." }, { status: 400 });
     }
 
     // ── 3. Sanitize notes (strip HTML tags, limit length)
-    const sanitizedNotes = typeof notes === "string"
-      ? notes.replace(/<[^>]*>/g, "").slice(0, 500)
-      : "";
+    const sanitizedNotes = notes.replace(/<[^>]*>/g, "").trim().slice(0, 500);
 
     // ── 4. Validate barber_id and service_id against known catalog
-    if (!VALID_BARBER_IDS.includes(barber_id)) {
+    const barber = INITIAL_BARBERS.find((b) => b.id === barber_id);
+    if (!barber) {
       return NextResponse.json({ error: "Invalid stylist selected." }, { status: 400 });
     }
 
@@ -190,23 +203,34 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Invalid service selected." }, { status: 400 });
     }
 
-    const barber = INITIAL_BARBERS.find((b) => b.id === barber_id);
+    // ── 5. Date format & IST past-date check
+    if (!DATE_REGEX.test(date)) {
+      return NextResponse.json({ error: "Please select a valid date." }, { status: 400 });
+    }
 
-    // ── 5. Date must not be in the past
-    const todayStr = new Date().toISOString().split("T")[0];
+    const todayStr = getTodayISTDateString();
     if (date < todayStr) {
       return NextResponse.json({ error: "Cannot book appointments in the past." }, { status: 400 });
     }
 
-    // ── 6. Validate time is within working hours (10:00 – 20:00)
-    const [hourStr] = (time as string).split(":");
-    const hour = parseInt(hourStr, 10);
+    // ── 6. Validate time is within working hours (9:00 AM – 9:00 PM)
+    const timeMatch = TIME_REGEX.exec(time);
+    if (!timeMatch) {
+      return NextResponse.json({ error: "Please select a valid time slot." }, { status: 400 });
+    }
+    const hour = parseInt(timeMatch[1], 10);
     if (isNaN(hour) || hour < OPEN_HOUR || hour >= CLOSE_HOUR) {
-      return NextResponse.json({ error: "Please select a time within working hours (10 AM – 8 PM)." }, { status: 400 });
+      return NextResponse.json(
+        { error: "Please select a time within working hours (9:00 AM – 9:00 PM)." },
+        { status: 400 }
+      );
     }
 
-    // ── 7. Rate limiting: max 3 bookings per email per hour
-    if (!checkRateLimit(customer_email.toLowerCase())) {
+    const normalizedTimeShort = `${timeMatch[1]}:${timeMatch[2]}`;
+    const normalizedTimeDB = `${normalizedTimeShort}:00`;
+
+    // ── 7. Rate limiting: max 10 bookings per email per hour
+    if (isRateLimited(customer_email)) {
       return NextResponse.json(
         { error: "Too many booking attempts. Please wait an hour and try again." },
         { status: 429 }
@@ -214,14 +238,14 @@ export async function POST(request: Request) {
     }
 
     const newBooking = {
-      id: "bk-" + Date.now().toString(36) + Math.random().toString(36).substr(2, 5),
+      id: "bk-" + Date.now().toString(36) + Math.random().toString(36).substring(2, 7),
       service_id,
       barber_id,
-      customer_name: customer_name.trim(),
+      customer_name,
       customer_phone,
-      customer_email: customer_email.toLowerCase().trim(),
+      customer_email,
       date,
-      time: time.length === 5 ? `${time}:00` : time,
+      time: normalizedTimeDB,
       status: "confirmed",
       notes: sanitizedNotes,
       created_at: new Date().toISOString(),
@@ -229,18 +253,22 @@ export async function POST(request: Request) {
       barber,
     };
 
-    const supabase = getSupabaseBrowserClient();
+    const supabase = getSupabaseServerClient();
 
     if (supabase) {
-      // Check if already booked
-      const { data: existing } = await supabase
+      // Check if slot is already booked
+      const { data: existing, error: checkError } = await supabase
         .from("bookings")
         .select("id")
         .eq("barber_id", barber_id)
         .eq("date", date)
-        .eq("time", newBooking.time)
+        .eq("time", normalizedTimeDB)
         .neq("status", "cancelled")
         .maybeSingle();
+
+      if (checkError) {
+        return NextResponse.json({ error: checkError.message }, { status: 500 });
+      }
 
       if (existing) {
         return NextResponse.json(
@@ -249,17 +277,60 @@ export async function POST(request: Request) {
         );
       }
 
+      // Ensure service and barber rows exist in Supabase to prevent foreign key errors
+      if (hasServiceRoleKey) {
+        await supabase.from("services").upsert(
+          {
+            id: service.id,
+            name: service.name,
+            category: service.category,
+            category_label: service.categoryLabel,
+            price: service.price,
+            duration: service.duration,
+            description: service.description || "",
+            popular: Boolean(service.popular),
+            gender: service.gender,
+          },
+          { onConflict: "id" }
+        );
+
+        const { error: barberUpsertError } = await supabase.from("barbers").upsert(
+          {
+            id: barber.id,
+            name: barber.name,
+            client_type: barber.clientType,
+            image: barber.image,
+            available_days: barber.availableDays,
+          },
+          { onConflict: "id" }
+        );
+
+        // Fallback if older Supabase DB still has CHECK (client_type IN ('men', 'unisex'))
+        if (barberUpsertError && barber.clientType === "women") {
+          await supabase.from("barbers").upsert(
+            {
+              id: barber.id,
+              name: barber.name,
+              client_type: "unisex",
+              image: barber.image,
+              available_days: barber.availableDays,
+            },
+            { onConflict: "id" }
+          );
+        }
+      }
+
       const { data, error } = await supabase
         .from("bookings")
         .insert([
           {
             service_id,
             barber_id,
-            customer_name: customer_name.trim(),
+            customer_name,
             customer_phone,
-            customer_email: customer_email.toLowerCase().trim(),
+            customer_email,
             date,
-            time: newBooking.time,
+            time: normalizedTimeDB,
             status: "confirmed",
             notes: sanitizedNotes,
           },
@@ -268,19 +339,37 @@ export async function POST(request: Request) {
         .single();
 
       if (error) {
+        // Unique constraint violation (concurrent double-booking)
+        if (error.code === "23505") {
+          return NextResponse.json(
+            { error: "This time slot was just booked by another client. Please choose another slot." },
+            { status: 409 }
+          );
+        }
+        // Foreign key violation (if seed.sql wasn't updated and no service role key)
+        if (error.code === "23503") {
+          return NextResponse.json(
+            {
+              error:
+                "Database catalog is out of sync for this service or stylist. Please run the latest supabase/seed.sql or set SUPABASE_SERVICE_ROLE_KEY.",
+            },
+            { status: 500 }
+          );
+        }
         return NextResponse.json({ error: error.message }, { status: 500 });
       }
 
-      // Send email in background
+      recordBookingAttempt(customer_email);
+
       await sendBookingConfirmationEmail({
-        customerName: customer_name.trim(),
+        customerName: customer_name,
         customerEmail: customer_email,
         customerPhone: customer_phone,
-        serviceName: service?.name || "Salon Treatment",
-        barberName: barber?.name || "Charlie Stylist",
+        serviceName: service.name,
+        barberName: barber.name,
         date,
-        time,
-        price: service?.price || 0,
+        time: normalizedTimeShort,
+        price: service.price,
       });
 
       return NextResponse.json({ success: true, booking: data });
@@ -291,7 +380,7 @@ export async function POST(request: Request) {
       (b) =>
         b.barber_id === barber_id &&
         b.date === date &&
-        b.time.substring(0, 5) === time.substring(0, 5) &&
+        String(b.time).substring(0, 5) === normalizedTimeShort &&
         b.status !== "cancelled"
     );
 
@@ -303,17 +392,17 @@ export async function POST(request: Request) {
     }
 
     inMemoryBookings.unshift(newBooking);
+    recordBookingAttempt(customer_email);
 
-    // Send confirmation email
     await sendBookingConfirmationEmail({
-      customerName: customer_name.trim(),
+      customerName: customer_name,
       customerEmail: customer_email,
       customerPhone: customer_phone,
-      serviceName: service?.name || "Salon Treatment",
-      barberName: barber?.name || "Charlie Stylist",
+      serviceName: service.name,
+      barberName: barber.name,
       date,
-      time,
-      price: service?.price || 0,
+      time: normalizedTimeShort,
+      price: service.price,
     });
 
     return NextResponse.json({ success: true, booking: newBooking });

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import crypto from "crypto";
-import { getSupabaseBrowserClient } from "@/lib/supabase/client";
+import { getSupabaseServerClient } from "@/lib/supabase/server";
 
 const ADMIN_SECRET = process.env.ADMIN_SECRET || "charlie-admin-2024";
 const DEFAULT_EMAIL = (process.env.ADMIN_EMAIL || "charliehairstudio26@gmail.com").toLowerCase();
@@ -25,7 +25,7 @@ export async function POST(request: Request) {
     const { action, email, password, setupCode, oldPassword, newPassword } = body;
 
     const normalizedEmail = (email || "").toLowerCase().trim();
-    const supabase = getSupabaseBrowserClient();
+    const supabase = getSupabaseServerClient();
 
     // ──────────────────────────────────────────────────────────────────────────
     // 1. LOGIN ACTION
