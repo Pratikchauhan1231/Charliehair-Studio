@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { Service, Barber } from "@/types";
+import { SHOP_INFO } from "@/lib/services-data";
 import {
   formatINR,
   formatTimeDisplay,
@@ -23,6 +24,8 @@ import {
   Phone,
   Mail,
   Loader2,
+  Check,
+  MessageCircle,
 } from "lucide-react";
 
 interface BookingFormProps {
@@ -30,6 +33,19 @@ interface BookingFormProps {
   barbers: Barber[];
   preselectedServiceId?: string;
   preselectedBarberId?: string;
+}
+
+function addMinutesToSlot(slot: string, minsToAdd: number): string {
+  const [h, m] = slot.split(":").map(Number);
+  const total = h * 60 + m + minsToAdd;
+  const nh = Math.floor(total / 60);
+  const nm = total % 60;
+  return `${String(nh).padStart(2, "0")}:${String(nm).padStart(2, "0")}`;
+}
+
+function slotToMinutes(slot: string): number {
+  const [h, m] = slot.split(":").map(Number);
+  return h * 60 + m;
 }
 
 export default function BookingForm({
@@ -40,8 +56,18 @@ export default function BookingForm({
 }: BookingFormProps) {
   const [currentStep, setCurrentStep] = useState(1);
 
-  // Form State
-  const [selectedServiceId, setSelectedServiceId] = useState(preselectedServiceId || "");
+  // Only time-slot bookable services (exclude Annual Memberships / Passes)
+  const bookableServices = useMemo(
+    () => services.filter((s) => s.category !== "combo_memberships"),
+    [services]
+  );
+
+  // Form State (supports multiple services)
+  const [selectedServiceIds, setSelectedServiceIds] = useState<string[]>(() =>
+    preselectedServiceId && bookableServices.some((s) => s.id === preselectedServiceId)
+      ? [preselectedServiceId]
+      : []
+  );
   const [selectedBarberId, setSelectedBarberId] = useState(
     preselectedBarberId || barbers[0]?.id || ""
   );
@@ -51,6 +77,7 @@ export default function BookingForm({
   const [customerPhone, setCustomerPhone] = useState("");
   const [customerEmail, setCustomerEmail] = useState("");
   const [notes, setNotes] = useState("");
+  const [honeypot, setHoneypot] = useState("");
 
   // Async States
   const [busyTimes, setBusyTimes] = useState<string[]>([]);
@@ -59,13 +86,57 @@ export default function BookingForm({
   const [errorMessage, setErrorMessage] = useState("");
   const [confirmedBooking, setConfirmedBooking] = useState<any>(null);
 
+  // Selected services objects & totals
+  const selectedServices = useMemo(
+    () => bookableServices.filter((s) => selectedServiceIds.includes(s.id)),
+    [bookableServices, selectedServiceIds]
+  );
+
+  const totalPrice = useMemo(
+    () => selectedServices.reduce((sum, s) => sum + s.price, 0),
+    [selectedServices]
+  );
+
+  const totalDuration = useMemo(
+    () => selectedServices.reduce((sum, s) => sum + (s.duration || 30), 0),
+    [selectedServices]
+  );
+
+  const isLongPackage = totalDuration > 240;
+
+  // Filter stylists by selected services' gender requirements
+  const compatibleBarbers = useMemo(() => {
+    const hasMenOnly = selectedServices.some((s) => s.gender === "men");
+    const hasWomenOnly = selectedServices.some((s) => s.gender === "women");
+
+    return barbers.filter((b) => {
+      if (hasMenOnly && hasWomenOnly) return b.clientType === "unisex";
+      if (hasMenOnly) return b.clientType === "men" || b.clientType === "unisex";
+      if (hasWomenOnly) return b.clientType === "women" || b.clientType === "unisex";
+      return true;
+    });
+  }, [barbers, selectedServices]);
+
+  // Keep selectedBarberId valid when services change
+  useEffect(() => {
+    if (
+      compatibleBarbers.length > 0 &&
+      !compatibleBarbers.some((b) => b.id === selectedBarberId)
+    ) {
+      setSelectedBarberId(compatibleBarbers[0].id);
+    }
+  }, [compatibleBarbers, selectedBarberId]);
+
   // Update selected service if preselected prop changes
   useEffect(() => {
-    if (preselectedServiceId) {
-      setSelectedServiceId(preselectedServiceId);
+    if (
+      preselectedServiceId &&
+      bookableServices.some((s) => s.id === preselectedServiceId)
+    ) {
+      setSelectedServiceIds([preselectedServiceId]);
       setErrorMessage("");
     }
-  }, [preselectedServiceId]);
+  }, [preselectedServiceId, bookableServices]);
 
   // Update selected barber if preselected prop changes
   useEffect(() => {
@@ -75,7 +146,7 @@ export default function BookingForm({
     }
   }, [preselectedBarberId, barbers]);
 
-  // Set default date in IST (use tomorrow if today's last slot 20:30 has already passed)
+  // Set default date in IST
   useEffect(() => {
     const currentIST = getCurrentISTTimeString();
     const defaultDate =
@@ -104,7 +175,6 @@ export default function BookingForm({
     }
   }, []);
 
-  // Fetch busy slots whenever barber or date changes
   useEffect(() => {
     if (selectedBarberId && selectedDate) {
       setSelectedTime("");
@@ -112,14 +182,36 @@ export default function BookingForm({
     }
   }, [selectedBarberId, selectedDate, fetchBusySlots]);
 
-  const selectedService = services.find((s) => s.id === selectedServiceId);
-  const selectedBarber = barbers.find((b) => b.id === selectedBarberId);
+  const toggleService = (id: string) => {
+    setSelectedServiceIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+    setErrorMessage("");
+  };
 
+  const selectedBarber = barbers.find((b) => b.id === selectedBarberId);
   const allSlots = generateDailyTimeSlots(9, 21, 30);
   const todayStr = getTodayISTDateString(0);
   const maxDateStr = getTodayISTDateString(30);
   const currentISTTime = getCurrentISTTimeString();
   const isSelectedDateToday = selectedDate === todayStr;
+
+  // Check if a start slot can fit the entire combined duration before 21:00 without hitting busyTimes
+  const isSlotAvailableForDuration = (startSlot: string): boolean => {
+    const duration = Math.max(30, totalDuration);
+    const startMins = slotToMinutes(startSlot);
+    if (startMins + duration > 21 * 60) return false;
+    if (isSelectedDateToday && startSlot <= currentISTTime) return false;
+
+    const blocksNeeded = Math.ceil(duration / 30);
+    for (let i = 0; i < blocksNeeded; i++) {
+      const checkSlot = addMinutesToSlot(startSlot, i * 30);
+      if (busyTimes.includes(checkSlot)) return false;
+    }
+    return true;
+  };
+
+  const combinedServiceNames = selectedServices.map((s) => s.name).join(" + ");
 
   // Submission handler
   const handleBookingSubmit = async (e: React.FormEvent) => {
@@ -130,7 +222,7 @@ export default function BookingForm({
     const trimmedPhone = customerPhone.trim();
     const trimmedEmail = customerEmail.trim();
 
-    if (!selectedServiceId || !selectedBarberId || !selectedDate || !selectedTime) {
+    if (selectedServiceIds.length === 0 || !selectedBarberId || !selectedDate || !selectedTime) {
       setErrorMessage("Please complete service, stylist, date, and time selection.");
       return;
     }
@@ -157,7 +249,8 @@ export default function BookingForm({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          service_id: selectedServiceId,
+          service_id: selectedServiceIds[0],
+          service_ids: selectedServiceIds,
           barber_id: selectedBarberId,
           customer_name: trimmedName,
           customer_phone: trimmedPhone,
@@ -165,6 +258,7 @@ export default function BookingForm({
           date: selectedDate,
           time: selectedTime,
           notes: notes.trim(),
+          website: honeypot,
         }),
       });
 
@@ -182,10 +276,9 @@ export default function BookingForm({
       }
 
       setConfirmedBooking(result.booking);
-      setCurrentStep(5); // Confirmation screen
+      setCurrentStep(5);
       fetchBusySlots(selectedBarberId, selectedDate);
 
-      // Trigger celebratory confetti
       try {
         confetti({
           particleCount: 120,
@@ -221,7 +314,7 @@ export default function BookingForm({
             Reserve Your Chair
           </h2>
           <p className="text-muted text-sm max-w-lg mx-auto">
-            Choose your service, preferred specialist, and an open slot. Instant confirmation &amp; zero double-booking.
+            Select one or more treatments, choose your specialist, and pick an open slot. Instant confirmation &amp; zero double-booking.
           </p>
         </div>
 
@@ -229,7 +322,7 @@ export default function BookingForm({
         {currentStep < 5 && (
           <div className="mb-10 max-w-xl mx-auto">
             <div className="flex items-center justify-between text-xs font-semibold text-muted mb-2">
-              <span className={currentStep >= 1 ? "text-gold-400 font-bold" : ""}>1. Service</span>
+              <span className={currentStep >= 1 ? "text-gold-400 font-bold" : ""}>1. Services</span>
               <span className={currentStep >= 2 ? "text-gold-400 font-bold" : ""}>2. Specialist</span>
               <span className={currentStep >= 3 ? "text-gold-400 font-bold" : ""}>3. Date &amp; Time</span>
               <span className={currentStep >= 4 ? "text-gold-400 font-bold" : ""}>4. Your Details</span>
@@ -252,51 +345,90 @@ export default function BookingForm({
             </div>
           )}
 
-          {/* STEP 1: CHOOSE SERVICE */}
+          {/* STEP 1: CHOOSE ONE OR MORE SERVICES */}
           {currentStep === 1 && (
             <div className="space-y-6 animate-fade-in">
-              <h3 className="font-serif text-xl font-bold text-offwhite flex items-center gap-2">
-                <Scissors className="w-5 h-5 text-gold-500" />
-                Select Your Treatment
-              </h3>
-
-              <div className="max-h-96 overflow-y-auto pr-2 space-y-3 custom-scrollbar">
-                {services.map((service) => (
-                  <div
-                    key={service.id}
-                    onClick={() => {
-                      setSelectedServiceId(service.id);
-                      setErrorMessage("");
-                    }}
-                    className={`p-4 rounded-xl border cursor-pointer transition-all flex items-center justify-between ${
-                      selectedServiceId === service.id
-                        ? "bg-gold-500/10 border-gold-500 shadow-md shadow-gold-500/10"
-                        : "bg-charcoal-900 border-charcoal-750 hover:border-gold-500/40"
-                    }`}
-                  >
-                    <div>
-                      <div className="flex items-center gap-2 mb-1">
-                        <span className="font-semibold text-sm text-offwhite">{service.name}</span>
-                        <span className="text-[10px] bg-charcoal-800 text-muted px-2 py-0.5 rounded">
-                          {service.duration} mins
-                        </span>
-                      </div>
-                      <p className="text-xs text-muted line-clamp-1">{service.description}</p>
-                    </div>
-
-                    <div className="text-right pl-4">
-                      <span className="font-serif text-base font-bold text-gold-400">
-                        {formatINR(service.price)}
-                      </span>
-                    </div>
-                  </div>
-                ))}
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <h3 className="font-serif text-xl font-bold text-offwhite flex items-center gap-2">
+                  <Scissors className="w-5 h-5 text-gold-500" />
+                  Select Your Treatments (Multi-Select)
+                </h3>
+                {selectedServices.length > 0 && (
+                  <span className="text-xs font-semibold text-gold-400 bg-gold-500/10 border border-gold-500/30 px-3 py-1 rounded-full">
+                    {selectedServices.length} selected • {totalDuration} mins • {formatINR(totalPrice)}
+                  </span>
+                )}
               </div>
 
-              <div className="flex justify-end pt-4 border-t border-charcoal-750">
+              <div className="max-h-96 overflow-y-auto pr-2 space-y-3 custom-scrollbar">
+                {bookableServices.map((service) => {
+                  const isChecked = selectedServiceIds.includes(service.id);
+                  return (
+                    <div
+                      key={service.id}
+                      onClick={() => toggleService(service.id)}
+                      className={`p-4 rounded-xl border cursor-pointer transition-all flex items-center justify-between gap-3 ${
+                        isChecked
+                          ? "bg-gold-500/10 border-gold-500 shadow-md shadow-gold-500/10"
+                          : "bg-charcoal-900 border-charcoal-750 hover:border-gold-500/40"
+                      }`}
+                    >
+                      <div className="flex items-start gap-3">
+                        <div
+                          className={`mt-0.5 w-5 h-5 rounded flex items-center justify-center border flex-shrink-0 ${
+                            isChecked
+                              ? "bg-gold-500 border-gold-500 text-charcoal-950"
+                              : "border-charcoal-600 bg-charcoal-850"
+                          }`}
+                        >
+                          {isChecked && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-2 mb-1 flex-wrap">
+                            <span className="font-semibold text-sm text-offwhite">{service.name}</span>
+                            <span className="text-[10px] bg-charcoal-800 text-muted px-2 py-0.5 rounded">
+                              {service.duration} mins
+                            </span>
+                          </div>
+                          <p className="text-xs text-muted line-clamp-1">{service.description}</p>
+                        </div>
+                      </div>
+
+                      <div className="text-right pl-2 flex-shrink-0">
+                        <span className="font-serif text-base font-bold text-gold-400">
+                          {formatINR(service.price)}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {isLongPackage && (
+                <div className="p-4 rounded-xl bg-gold-500/10 border border-gold-500/30 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
+                  <span className="text-beige-100">
+                    Your selection totals <strong>{totalDuration} mins ({(totalDuration / 60).toFixed(1)} hrs)</strong>. For packages over 4 hours, we recommend calling to confirm your preferred day.
+                  </span>
+                  <a
+                    href={`tel:${SHOP_INFO.phone.replace(/\s+/g, "")}`}
+                    className="inline-flex items-center gap-1.5 bg-gold-500 text-charcoal-950 font-bold px-4 py-2 rounded-full whitespace-nowrap"
+                  >
+                    <Phone className="w-3.5 h-3.5" />
+                    Call to Confirm
+                  </a>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between pt-4 border-t border-charcoal-750 gap-3 flex-wrap">
+                <span className="text-[11px] text-muted">
+                  Looking for Annual Passes?{" "}
+                  <a href="#services" className="text-gold-400 underline">
+                    Inquire via WhatsApp in Services
+                  </a>
+                </span>
                 <button
                   type="button"
-                  disabled={!selectedServiceId}
+                  disabled={selectedServiceIds.length === 0}
                   onClick={() => {
                     setErrorMessage("");
                     setCurrentStep(2);
@@ -310,7 +442,7 @@ export default function BookingForm({
             </div>
           )}
 
-          {/* STEP 2: CHOOSE BARBER / STYLIST */}
+          {/* STEP 2: CHOOSE COMPATIBLE BARBER / STYLIST */}
           {currentStep === 2 && (
             <div className="space-y-6 animate-fade-in">
               <div className="flex items-center justify-between flex-wrap gap-2">
@@ -319,12 +451,12 @@ export default function BookingForm({
                   Select Your Artist
                 </h3>
                 <span className="text-xs text-gold-400">
-                  {selectedService?.name} • {formatINR(selectedService?.price || 0)}
+                  {combinedServiceNames} ({totalDuration} mins) • {formatINR(totalPrice)}
                 </span>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {barbers.map((barber) => (
+                {compatibleBarbers.map((barber) => (
                   <div
                     key={barber.id}
                     onClick={() => {
@@ -392,13 +524,39 @@ export default function BookingForm({
           {/* STEP 3: CHOOSE DATE & AVAILABLE TIME SLOT */}
           {currentStep === 3 && (
             <div className="space-y-6 animate-fade-in">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between flex-wrap gap-2">
                 <h3 className="font-serif text-xl font-bold text-offwhite flex items-center gap-2">
                   <CalendarIcon className="w-5 h-5 text-gold-500" />
                   Pick Date &amp; Free Slot
                 </h3>
-                <span className="text-xs text-muted">With {selectedBarber?.name}</span>
+                <span className="text-xs text-muted">
+                  With {selectedBarber?.name} • {totalDuration} mins
+                </span>
               </div>
+
+              {isLongPackage && (
+                <div className="p-4 rounded-xl bg-gold-500/10 border border-gold-500/30 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
+                  <span className="text-beige-100">
+                    For multi-hour packages ({totalDuration} mins), you can also call or WhatsApp us directly to coordinate your sitting.
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <a
+                      href={`tel:${SHOP_INFO.phone.replace(/\s+/g, "")}`}
+                      className="inline-flex items-center gap-1 bg-charcoal-800 border border-gold-500/40 text-gold-400 font-semibold px-3 py-1.5 rounded-full"
+                    >
+                      <Phone className="w-3 h-3" /> Call
+                    </a>
+                    <a
+                      href={`https://wa.me/${SHOP_INFO.whatsappNumber}?text=${encodeURIComponent(`Hi Charlie Hair Studio, I want to confirm a slot for ${combinedServiceNames} on ${selectedDate}.`)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 bg-green-700 text-white font-semibold px-3 py-1.5 rounded-full"
+                    >
+                      <MessageCircle className="w-3 h-3" /> WhatsApp
+                    </a>
+                  </div>
+                </div>
+              )}
 
               {/* Date Input */}
               <div className="bg-charcoal-900 p-4 rounded-xl border border-charcoal-750">
@@ -436,9 +594,8 @@ export default function BookingForm({
 
                 <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5 max-h-60 overflow-y-auto pr-1">
                   {allSlots.map((slot) => {
-                    const isBooked = busyTimes.includes(slot);
-                    const isPastToday = isSelectedDateToday && slot <= currentISTTime;
-                    const isDisabled = isBooked || isPastToday;
+                    const isAvailable = isSlotAvailableForDuration(slot);
+                    const isDisabled = !isAvailable;
                     const isSelected = selectedTime === slot;
 
                     return (
@@ -463,13 +620,13 @@ export default function BookingForm({
                     );
                   })}
                 </div>
-                {isSelectedDateToday && allSlots.every((slot) => busyTimes.includes(slot) || slot <= currentISTTime) ? (
+                {allSlots.every((slot) => !isSlotAvailableForDuration(slot)) ? (
                   <p className="text-xs text-gold-400 mt-3">
-                    No remaining slots today — please select tomorrow&apos;s date above to see all open slots.
+                    No slots available for a {totalDuration}-min session on this date — please select another date above.
                   </p>
                 ) : (
                   <p className="text-[11px] text-muted mt-2">
-                    * Strikethrough slots are already occupied or passed to prevent double-booking.
+                    * Slots that cannot fit your full {totalDuration}-minute session are disabled to prevent double-booking.
                   </p>
                 )}
               </div>
@@ -507,11 +664,25 @@ export default function BookingForm({
                 Your Contact Information
               </h3>
 
+              {/* Honeypot field to catch automated spam bots */}
+              <div className="hidden" aria-hidden="true">
+                <label htmlFor="website-field">Website</label>
+                <input
+                  id="website-field"
+                  type="text"
+                  name="website"
+                  tabIndex={-1}
+                  autoComplete="off"
+                  value={honeypot}
+                  onChange={(e) => setHoneypot(e.target.value)}
+                />
+              </div>
+
               {/* Booking Summary Pill */}
               <div className="p-4 rounded-xl bg-charcoal-900 border border-gold-500/30 flex flex-wrap items-center justify-between gap-3 text-xs">
                 <div>
-                  <span className="text-muted block">Selected Service</span>
-                  <span className="font-bold text-offwhite">{selectedService?.name}</span>
+                  <span className="text-muted block">Selected Services ({totalDuration} mins)</span>
+                  <span className="font-bold text-offwhite">{combinedServiceNames}</span>
                 </div>
                 <div>
                   <span className="text-muted block">Stylist</span>
@@ -526,7 +697,7 @@ export default function BookingForm({
                 <div>
                   <span className="text-muted block">Estimated Price</span>
                   <span className="font-serif font-bold text-gold-400 text-sm">
-                    {formatINR(selectedService?.price || 0)}
+                    {formatINR(totalPrice)}
                   </span>
                 </div>
               </div>
@@ -653,9 +824,13 @@ export default function BookingForm({
                 </div>
 
                 <div className="space-y-2 text-xs">
+                  <div className="flex justify-between gap-4">
+                    <span className="text-muted">Treatments:</span>
+                    <span className="font-semibold text-offwhite text-right">{combinedServiceNames}</span>
+                  </div>
                   <div className="flex justify-between">
-                    <span className="text-muted">Treatment:</span>
-                    <span className="font-semibold text-offwhite">{selectedService?.name}</span>
+                    <span className="text-muted">Duration:</span>
+                    <span className="font-semibold text-offwhite">{totalDuration} mins</span>
                   </div>
                   <div className="flex justify-between">
                     <span className="text-muted">Stylist:</span>
@@ -672,7 +847,7 @@ export default function BookingForm({
                   <div className="flex justify-between border-t border-charcoal-800 pt-2">
                     <span className="text-muted">Total (Pay at Salon):</span>
                     <span className="font-serif font-bold text-base text-gold-400">
-                      {formatINR(selectedService?.price || 0)}
+                      {formatINR(totalPrice)}
                     </span>
                   </div>
                 </div>
@@ -695,7 +870,7 @@ export default function BookingForm({
                 </button>
                 <a
                   href={`https://wa.me/919624969690?text=Hi%20Charlie%20Hair%20Studio,%20I%20just%20booked%20an%20appointment%20for%20${encodeURIComponent(
-                    selectedService?.name || "Service"
+                    combinedServiceNames || "Service"
                   )}%20on%20${selectedDate}%20at%20${selectedTime}.`}
                   target="_blank"
                   rel="noopener noreferrer"

@@ -111,8 +111,8 @@ CREATE POLICY "Public Read Working Hours" ON working_hours FOR SELECT USING (tru
 CREATE POLICY "Public Read Blocked Slots" ON blocked_slots FOR SELECT USING (true);
 CREATE POLICY "Public Read Reviews" ON reviews FOR SELECT USING (true);
 
--- Public can read booked slots to check availability (only date, time, barber_id)
-CREATE POLICY "Public Read Bookings Availability" ON bookings FOR SELECT USING (true);
+-- Note: Anonymous users CANNOT SELECT from bookings (protects customer names, phones, emails).
+-- Slot availability is served safely via the /api/bookings server endpoint.
 
 -- Public can create new bookings
 CREATE POLICY "Public Create Bookings" ON bookings FOR INSERT WITH CHECK (true);

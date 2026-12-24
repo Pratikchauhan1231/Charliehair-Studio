@@ -76,8 +76,8 @@ export default function Footer() {
                 </Link>
               </li>
               <li>
-                <Link href="/admin" className="hover:text-gold-400 transition-colors">
-                  Admin Dashboard
+                <Link href="#location" className="hover:text-offwhite transition-colors">
+                  Location &amp; Hours
                 </Link>
               </li>
             </ul>
@@ -109,14 +109,14 @@ export default function Footer() {
             </div>
             <div className="flex items-center gap-2.5 text-xs text-muted">
               <Phone className="w-4 h-4 text-gold-500 flex-shrink-0" />
-              <a href={`tel:${SHOP_INFO.phone}`} className="hover:text-offwhite">
+              <a href={`tel:${SHOP_INFO.phone.replace(/\s+/g, "")}`} className="hover:text-offwhite">
                 {SHOP_INFO.phone}
               </a>
             </div>
             <div className="flex items-center gap-2.5 text-xs text-muted">
               <Mail className="w-4 h-4 text-gold-500 flex-shrink-0" />
-              <a href={`mailto:${SHOP_INFO.email}`} className="hover:text-offwhite">
-                {SHOP_INFO.email}
+              <a href="#location" className="hover:text-offwhite">
+                charliehairstudio26 [at] gmail [dot] com
               </a>
             </div>
           </div>
@@ -128,7 +128,7 @@ export default function Footer() {
           <div className="flex items-center gap-6">
             <span>Designed for Charlie Hair Studio • Ahmedabad</span>
             <a
-              href="#"
+              href="#top"
               className="p-2 rounded-full bg-charcoal-850 hover:bg-gold-500 hover:text-charcoal-950 text-muted transition-colors"
               aria-label="Back to top"
             >

@@ -82,20 +82,25 @@ export default function Reviews({ reviews }: ReviewsProps) {
               <ChevronLeft className="w-4 h-4" />
             </button>
 
-            {/* Indicator Dots */}
-            <div className="flex items-center gap-2">
-              {reviews.map((_, idx) => (
-                <button
-                  key={idx}
-                  onClick={() => setCurrentIndex(idx)}
-                  className={`h-2 rounded-full transition-all ${
-                    idx === currentIndex
-                      ? "w-8 bg-gold-500"
-                      : "w-2 bg-charcoal-700 hover:bg-charcoal-600"
-                  }`}
-                  aria-label={`Go to slide ${idx + 1}`}
-                />
-              ))}
+            {/* Indicator Dots & Count */}
+            <div className="flex flex-col items-center gap-1.5">
+              <div className="flex items-center gap-2">
+                {reviews.map((_, idx) => (
+                  <button
+                    key={idx}
+                    onClick={() => setCurrentIndex(idx)}
+                    className={`h-2 rounded-full transition-all ${
+                      idx === currentIndex
+                        ? "w-8 bg-gold-500"
+                        : "w-2 bg-charcoal-700 hover:bg-charcoal-600"
+                    }`}
+                    aria-label={`Go to slide ${idx + 1}`}
+                  />
+                ))}
+              </div>
+              <span className="text-[10px] text-muted">
+                Review {currentIndex + 1} of {reviews.length}
+              </span>
             </div>
 
             <button

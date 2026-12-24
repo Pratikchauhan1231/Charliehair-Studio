@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect } from "react";
 import Link from "next/link";
-import { Scissors, Menu, X, Phone, Calendar, ShieldCheck } from "lucide-react";
+import { Scissors, Menu, X, Phone, Calendar } from "lucide-react";
 import { SHOP_INFO } from "@/lib/services-data";
 
 export default function Navbar() {
@@ -56,20 +56,12 @@ export default function Navbar() {
             <Link href="#location" className="hover:text-gold-500 transition-colors">
               Location & Hours
             </Link>
-            <Link
-              href="/admin"
-              className="text-muted hover:text-offwhite flex items-center gap-1 text-xs border border-charcoal-700 px-2 py-1 rounded transition-colors"
-              title="Admin Portal"
-            >
-              <ShieldCheck className="w-3.5 h-3.5 text-gold-500" />
-              Admin
-            </Link>
           </nav>
 
           {/* Action CTAs */}
           <div className="hidden lg:flex items-center gap-4">
             <a
-              href={`tel:${SHOP_INFO.phone}`}
+              href={`tel:${SHOP_INFO.phone.replace(/\s+/g, "")}`}
               className="text-xs text-muted hover:text-gold-500 flex items-center gap-1.5 transition-colors"
             >
               <Phone className="w-3.5 h-3.5 text-gold-500" />
@@ -140,13 +132,6 @@ export default function Navbar() {
             className="block text-base font-medium text-beige-100 hover:text-gold-500"
           >
             Location & Contact
-          </Link>
-          <Link
-            href="/admin"
-            onClick={() => setMobileMenuOpen(false)}
-            className="block text-sm text-muted pt-2 border-t border-charcoal-800"
-          >
-            Owner / Staff Admin Login
           </Link>
         </div>
       )}

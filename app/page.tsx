@@ -24,7 +24,7 @@ export default function HomePage() {
   };
 
   return (
-    <main className="min-h-screen bg-charcoal-900 text-offwhite flex flex-col selection:bg-gold-500 selection:text-charcoal-950">
+    <main id="top" className="min-h-screen bg-charcoal-900 text-offwhite flex flex-col selection:bg-gold-500 selection:text-charcoal-950">
       {/* Sticky Header */}
       <Navbar />
 

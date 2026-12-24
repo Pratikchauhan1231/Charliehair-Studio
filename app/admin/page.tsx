@@ -128,7 +128,8 @@ export default function AdminPage() {
 
   // Fetch real-time bookings from API
   const loadBookings = (tokenToUse?: string) => {
-    const activeSec = tokenToUse || adminToken || sessionStorage.getItem("admin_token") || "charlie-admin-2024";
+    const activeSec = tokenToUse || adminToken || sessionStorage.getItem("admin_token") || "";
+    if (!activeSec) return;
     fetch("/api/bookings?all=true", {
       headers: { "x-admin-secret": activeSec },
     })
@@ -250,7 +251,7 @@ export default function AdminPage() {
         method: "PATCH",
         headers: {
           "Content-Type": "application/json",
-          "x-admin-secret": adminToken || sessionStorage.getItem("admin_token") || "charlie-admin-2024",
+          "x-admin-secret": adminToken || sessionStorage.getItem("admin_token") || "",
         },
         body: JSON.stringify({ id, status: newStatus }),
       });
@@ -273,7 +274,7 @@ export default function AdminPage() {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "x-admin-secret": adminToken || sessionStorage.getItem("admin_token") || "charlie-admin-2024",
+          "x-admin-secret": adminToken || sessionStorage.getItem("admin_token") || "",
         },
         body: JSON.stringify({
           action: "change-password",
@@ -401,7 +402,7 @@ export default function AdminPage() {
                 required
                 value={loginEmail}
                 onChange={(e) => setLoginEmail(e.target.value)}
-                placeholder="charliehairstudio26@gmail.com"
+                placeholder="Enter your email"
                 className="w-full bg-charcoal-850 border border-charcoal-700 rounded-lg px-4 py-2.5 text-sm text-offwhite focus:border-gold-500 focus:outline-none"
               />
             </div>
@@ -439,14 +440,13 @@ export default function AdminPage() {
                 <div>
                   <label className="block text-xs font-semibold uppercase tracking-wider text-muted mb-1.5 flex items-center justify-between">
                     <span>Salon Setup Security Key</span>
-                    <span className="text-[10px] text-gold-400 font-normal">Default: charlie2024</span>
                   </label>
                   <input
-                    type="text"
+                    type="password"
                     required
                     value={setupCode}
                     onChange={(e) => setSetupCode(e.target.value)}
-                    placeholder="Enter salon key (e.g. charlie2024)"
+                    placeholder="Enter salon setup key"
                     className="w-full bg-charcoal-850 border border-charcoal-700 rounded-lg px-4 py-2.5 text-sm text-offwhite focus:border-gold-500 focus:outline-none"
                   />
                   <p className="text-[11px] text-muted mt-1">
@@ -470,12 +470,9 @@ export default function AdminPage() {
           </form>
 
           <div className="text-center pt-2 border-t border-charcoal-800">
-            <p className="text-[11px] text-muted">
-              Default Login: <span className="text-gold-400">charliehairstudio26@gmail.com</span> / <span className="text-gold-400">charlie123</span>
-            </p>
             <Link
               href="/"
-              className="inline-block mt-3 text-xs text-muted hover:text-offwhite underline"
+              className="inline-block mt-2 text-xs text-muted hover:text-offwhite underline"
             >
               ← Back to Main Website
             </Link>

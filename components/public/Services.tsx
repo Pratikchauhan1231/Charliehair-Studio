@@ -3,7 +3,8 @@
 import React, { useState } from "react";
 import { Service } from "@/types";
 import { formatINR } from "@/lib/utils";
-import { Clock, Sparkles, Search, CheckCircle2, ArrowRight } from "lucide-react";
+import { SHOP_INFO } from "@/lib/services-data";
+import { Clock, Sparkles, Search, MessageCircle, ArrowRight, Phone } from "lucide-react";
 
 interface ServicesProps {
   initialServices: Service[];
@@ -141,13 +142,33 @@ export default function Services({ initialServices, onSelectService }: ServicesP
                   </span>
                 </div>
 
-                <button
-                  onClick={() => handleBookClick(service.id)}
-                  className="inline-flex items-center gap-1.5 bg-charcoal-800 hover:bg-gold-500 hover:text-charcoal-950 text-beige-100 text-xs font-semibold px-4 py-2 rounded-full border border-charcoal-700 hover:border-gold-500 transition-all active:scale-95"
-                >
-                  Book Slot
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
+                {service.category === "combo_memberships" ? (
+                  <a
+                    href={`https://wa.me/${SHOP_INFO.whatsappNumber}?text=${encodeURIComponent(`Hi Charlie Hair Studio, I would like to inquire about the ${service.name} (${formatINR(service.price)}).`)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 bg-green-700/80 hover:bg-green-600 text-white text-xs font-semibold px-4 py-2 rounded-full transition-all active:scale-95"
+                  >
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    Inquire on WhatsApp
+                  </a>
+                ) : service.duration > 240 ? (
+                  <a
+                    href={`tel:${SHOP_INFO.phone.replace(/\s+/g, "")}`}
+                    className="inline-flex items-center gap-1.5 bg-charcoal-800 hover:bg-gold-500 hover:text-charcoal-950 text-gold-400 text-xs font-semibold px-4 py-2 rounded-full border border-gold-500/40 transition-all active:scale-95"
+                  >
+                    <Phone className="w-3.5 h-3.5" />
+                    Call to Confirm
+                  </a>
+                ) : (
+                  <button
+                    onClick={() => handleBookClick(service.id)}
+                    className="inline-flex items-center gap-1.5 bg-charcoal-800 hover:bg-gold-500 hover:text-charcoal-950 text-beige-100 text-xs font-semibold px-4 py-2 rounded-full border border-charcoal-700 hover:border-gold-500 transition-all active:scale-95"
+                  >
+                    Book Slot
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             </div>
           ))}

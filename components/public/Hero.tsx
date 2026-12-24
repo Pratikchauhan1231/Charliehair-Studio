@@ -64,8 +64,8 @@ export default function Hero() {
               <Star className="w-4 h-4 fill-gold-400" />
             </div>
             <div>
-              <p className="text-xs font-semibold text-offwhite">4.9 / 5.0 Rating</p>
-              <p className="text-[11px] text-muted">Over 500+ happy clients</p>
+              <p className="text-xs font-semibold text-offwhite">5.0 / 5.0 Client Rating</p>
+              <p className="text-[11px] text-muted">Verified Google Reviews</p>
             </div>
           </div>
 

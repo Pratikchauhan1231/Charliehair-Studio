@@ -15,6 +15,7 @@ const playfair = Playfair_Display({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL("https://charliehairstudio.vercel.app"),
   title: "Charlie Hair Studio | Premium Unisex Salon in Ahmedabad",
   description:
     "Look Good • Feel Good. Premium haircuts, grooming, chemical hair treatments, relaxing spas, and bridal/groom packages at Charlie Hair Studio, Jodhpur Village, Ahmedabad.",
@@ -31,10 +32,24 @@ export const metadata: Metadata = {
   openGraph: {
     title: "Charlie Hair Studio | Unisex Salon Ahmedabad",
     description: "Premium hair, skin, and grooming treatments. Book online today.",
-    url: "https://charliehairstudio.com",
+    url: "https://charliehairstudio.vercel.app",
     siteName: "Charlie Hair Studio",
     locale: "en_IN",
     type: "website",
+    images: [
+      {
+        url: "/images/barbers/jigar.jpg",
+        width: 1200,
+        height: 630,
+        alt: "Charlie Hair Studio - Unisex Salon in Jodhpur Village, Ahmedabad",
+      },
+    ],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "Charlie Hair Studio | Unisex Salon Ahmedabad",
+    description: "Premium hair, skin, and grooming treatments. Book online today.",
+    images: ["/images/barbers/jigar.jpg"],
   },
 };
 

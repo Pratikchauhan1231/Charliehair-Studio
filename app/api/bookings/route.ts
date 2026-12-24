@@ -45,6 +45,23 @@ function recordBookingAttempt(email: string): void {
 // In-memory store for zero-config testing / fallback if Supabase is paused or unreachable
 const inMemoryBookings: any[] = [];
 
+function addMinutesToTime(hhmm: string, mins: number): string {
+  const [h, m] = hhmm.split(":").map(Number);
+  const total = h * 60 + m + mins;
+  const nh = Math.floor(total / 60);
+  const nm = total % 60;
+  return `${String(nh).padStart(2, "0")}:${String(nm).padStart(2, "0")}`;
+}
+
+function expandSlotsForDuration(startTime: string, durationMinutes: number): string[] {
+  const blocks = Math.max(1, Math.ceil(durationMinutes / 30));
+  const slots: string[] = [];
+  for (let i = 0; i < blocks; i++) {
+    slots.push(addMinutesToTime(startTime, i * 30));
+  }
+  return slots;
+}
+
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const barberId = searchParams.get("barber_id");
@@ -99,16 +116,33 @@ export async function GET(request: Request) {
 
   if (supabase) {
     try {
-      const { data, error } = await supabase
-        .from("bookings")
-        .select("time, status")
-        .eq("barber_id", barberId)
-        .eq("date", date)
-        .neq("status", "cancelled");
+      const [{ data, error }, { data: blockedData }] = await Promise.all([
+        supabase
+          .from("bookings")
+          .select("time, status, service:services(duration)")
+          .eq("barber_id", barberId)
+          .eq("date", date)
+          .neq("status", "cancelled"),
+        supabase
+          .from("blocked_slots")
+          .select("time")
+          .eq("barber_id", barberId)
+          .eq("date", date),
+      ]);
 
       if (!error) {
-        const busyTimes = (data || []).map((b) => String(b.time).substring(0, 5));
-        return NextResponse.json({ busyTimes });
+        const busySet = new Set<string>();
+        for (const b of data || []) {
+          const start = String(b.time).substring(0, 5);
+          const dur = (b as any).service?.duration || 30;
+          for (const slot of expandSlotsForDuration(start, dur)) {
+            busySet.add(slot);
+          }
+        }
+        for (const bl of blockedData || []) {
+          busySet.add(String(bl.time).substring(0, 5));
+        }
+        return NextResponse.json({ busyTimes: Array.from(busySet) });
       }
 
       if (!isSupabaseUnavailableError(error)) {
@@ -121,11 +155,18 @@ export async function GET(request: Request) {
   }
 
   // Fallback to local memory store
-  const busyTimes = inMemoryBookings
-    .filter((b) => b.barber_id === barberId && b.date === date && b.status !== "cancelled")
-    .map((b) => String(b.time).substring(0, 5));
+  const busySet = new Set<string>();
+  for (const b of inMemoryBookings) {
+    if (b.barber_id === barberId && b.date === date && b.status !== "cancelled") {
+      const start = String(b.time).substring(0, 5);
+      const dur = b.totalDuration || b.service?.duration || 30;
+      for (const slot of expandSlotsForDuration(start, dur)) {
+        busySet.add(slot);
+      }
+    }
+  }
 
-  return NextResponse.json({ busyTimes });
+  return NextResponse.json({ busyTimes: Array.from(busySet) });
 }
 
 export async function PATCH(request: Request) {
@@ -172,7 +213,18 @@ export async function POST(request: Request) {
   try {
     const body = await request.json();
 
-    const service_id = typeof body.service_id === "string" ? body.service_id.trim() : "";
+    // ── 0. Honeypot anti-bot check
+    if (typeof body.website === "string" && body.website.trim().length > 0) {
+      return NextResponse.json({ error: "Invalid submission." }, { status: 400 });
+    }
+
+    const rawServiceIds: string[] = Array.isArray(body.service_ids)
+      ? body.service_ids.map((id: unknown) => (typeof id === "string" ? id.trim() : "")).filter(Boolean)
+      : [];
+    const fallbackServiceId = typeof body.service_id === "string" ? body.service_id.trim() : "";
+    const service_ids = rawServiceIds.length > 0 ? rawServiceIds : fallbackServiceId ? [fallbackServiceId] : [];
+    const service_id = service_ids[0] || "";
+
     const barber_id = typeof body.barber_id === "string" ? body.barber_id.trim() : "";
     const customer_name = typeof body.customer_name === "string" ? body.customer_name.trim() : "";
     const customer_phone = typeof body.customer_phone === "string" ? body.customer_phone.trim() : "";
@@ -214,16 +266,44 @@ export async function POST(request: Request) {
     // ── 3. Sanitize notes (strip HTML tags, limit length)
     const sanitizedNotes = notes.replace(/<[^>]*>/g, "").trim().slice(0, 500);
 
-    // ── 4. Validate barber_id and service_id against known catalog
+    // ── 4. Validate barber_id and service_ids against known catalog
     const barber = INITIAL_BARBERS.find((b) => b.id === barber_id);
     if (!barber) {
       return NextResponse.json({ error: "Invalid stylist selected." }, { status: 400 });
     }
 
-    const service = INITIAL_SERVICES.find((s) => s.id === service_id);
-    if (!service) {
+    const selectedServices = service_ids
+      .map((id) => INITIAL_SERVICES.find((s) => s.id === id))
+      .filter((s): s is NonNullable<typeof s> => Boolean(s));
+
+    if (selectedServices.length !== service_ids.length || selectedServices.length === 0) {
       return NextResponse.json({ error: "Invalid service selected." }, { status: 400 });
     }
+
+    if (selectedServices.some((s) => s.category === "combo_memberships")) {
+      return NextResponse.json(
+        { error: "Annual Memberships & Passes cannot be booked as time slots. Please inquire via WhatsApp." },
+        { status: 400 }
+      );
+    }
+
+    // Validate stylist & service gender compatibility
+    const hasMenOnly = selectedServices.some((s) => s.gender === "men");
+    const hasWomenOnly = selectedServices.some((s) => s.gender === "women");
+    if (
+      (hasMenOnly && barber.clientType === "women") ||
+      (hasWomenOnly && barber.clientType === "men")
+    ) {
+      return NextResponse.json(
+        { error: `${barber.name} is not available for the selected service gender.` },
+        { status: 400 }
+      );
+    }
+
+    const service = selectedServices[0];
+    const totalDuration = selectedServices.reduce((sum, s) => sum + (s.duration || 30), 0);
+    const totalPrice = selectedServices.reduce((sum, s) => sum + s.price, 0);
+    const combinedServiceName = selectedServices.map((s) => s.name).join(" + ");
 
     // ── 5. Date format & IST past-date check
     if (!DATE_REGEX.test(date)) {
@@ -241,15 +321,19 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Please select a valid time slot." }, { status: 400 });
     }
     const hour = parseInt(timeMatch[1], 10);
-    if (isNaN(hour) || hour < OPEN_HOUR || hour >= CLOSE_HOUR) {
+    const minute = parseInt(timeMatch[2], 10);
+    const startMins = hour * 60 + minute;
+    if (isNaN(hour) || hour < OPEN_HOUR || startMins + totalDuration > CLOSE_HOUR * 60) {
       return NextResponse.json(
-        { error: "Please select a time within working hours (9:00 AM – 9:00 PM)." },
+        { error: "Selected time and duration exceed working hours (9:00 AM – 9:00 PM)." },
         { status: 400 }
       );
     }
 
     const normalizedTimeShort = `${timeMatch[1]}:${timeMatch[2]}`;
     const normalizedTimeDB = `${normalizedTimeShort}:00`;
+    const neededSlots = expandSlotsForDuration(normalizedTimeShort, totalDuration);
+    const neededSlotsDB = neededSlots.map((s) => `${s}:00`);
 
     // ── 7. Rate limiting: max 10 bookings per email per hour
     if (isRateLimited(customer_email)) {
@@ -258,6 +342,11 @@ export async function POST(request: Request) {
         { status: 429 }
       );
     }
+
+    const combinedNotes =
+      selectedServices.length > 1
+        ? `[Services: ${combinedServiceName}] ${sanitizedNotes}`.trim().slice(0, 500)
+        : sanitizedNotes;
 
     const newBooking = {
       id: "bk-" + Date.now().toString(36) + Math.random().toString(36).substring(2, 7),
@@ -269,9 +358,10 @@ export async function POST(request: Request) {
       date,
       time: normalizedTimeDB,
       status: "confirmed",
-      notes: sanitizedNotes,
+      notes: combinedNotes,
+      totalDuration,
       created_at: new Date().toISOString(),
-      service,
+      service: { ...service, name: combinedServiceName, price: totalPrice, duration: totalDuration },
       barber,
     };
 
@@ -280,15 +370,33 @@ export async function POST(request: Request) {
 
     if (supabase) {
       try {
-        // Check if slot is already booked
-        const { data: existing, error: checkError } = await supabase
-          .from("bookings")
-          .select("id")
-          .eq("barber_id", barber_id)
-          .eq("date", date)
-          .eq("time", normalizedTimeDB)
-          .neq("status", "cancelled")
-          .maybeSingle();
+        // Check if any slot across the full duration is already booked or blocked
+        const [{ data: existingBookings, error: checkError }, { data: blockedSlots }] = await Promise.all([
+          supabase
+            .from("bookings")
+            .select("time, service:services(duration)")
+            .eq("barber_id", barber_id)
+            .eq("date", date)
+            .neq("status", "cancelled"),
+          supabase
+            .from("blocked_slots")
+            .select("time")
+            .eq("barber_id", barber_id)
+            .eq("date", date)
+            .in("time", neededSlotsDB),
+        ]);
+
+        const occupiedSet = new Set<string>();
+        for (const b of existingBookings || []) {
+          const bStart = String(b.time).substring(0, 5);
+          const bDur = (b as any).service?.duration || 30;
+          for (const s of expandSlotsForDuration(bStart, bDur)) {
+            occupiedSet.add(s);
+          }
+        }
+        const hasOverlap =
+          neededSlots.some((s) => occupiedSet.has(s)) ||
+          (blockedSlots && blockedSlots.length > 0);
 
         if (checkError) {
           if (!isSupabaseUnavailableError(checkError)) {
@@ -299,9 +407,9 @@ export async function POST(request: Request) {
             checkError.message
           );
         } else {
-          if (existing) {
+          if (hasOverlap) {
             return NextResponse.json(
-              { error: "This time slot was just booked by another client. Please choose another slot." },
+              { error: "This time slot overlaps with an existing booking or blocked hour. Please choose another slot." },
               { status: 409 }
             );
           }
@@ -361,7 +469,7 @@ export async function POST(request: Request) {
                 date,
                 time: normalizedTimeDB,
                 status: "confirmed",
-                notes: sanitizedNotes,
+                notes: combinedNotes,
               },
             ])
             .select()
@@ -398,11 +506,11 @@ export async function POST(request: Request) {
               customerName: customer_name,
               customerEmail: customer_email,
               customerPhone: customer_phone,
-              serviceName: service.name,
+              serviceName: combinedServiceName,
               barberName: barber.name,
               date,
               time: normalizedTimeShort,
-              price: service.price,
+              price: totalPrice,
             });
 
             return NextResponse.json({ success: true, booking: data });
@@ -417,14 +525,18 @@ export async function POST(request: Request) {
     }
 
     if (!savedToSupabase) {
-      // In-Memory Fallback Check
-      const exists = inMemoryBookings.some(
-        (b) =>
-          b.barber_id === barber_id &&
-          b.date === date &&
-          String(b.time).substring(0, 5) === normalizedTimeShort &&
-          b.status !== "cancelled"
-      );
+      // In-Memory Fallback Check (full duration overlap)
+      const memOccupied = new Set<string>();
+      for (const b of inMemoryBookings) {
+        if (b.barber_id === barber_id && b.date === date && b.status !== "cancelled") {
+          const bStart = String(b.time).substring(0, 5);
+          const bDur = b.totalDuration || b.service?.duration || 30;
+          for (const s of expandSlotsForDuration(bStart, bDur)) {
+            memOccupied.add(s);
+          }
+        }
+      }
+      const exists = neededSlots.some((s) => memOccupied.has(s));
 
       if (exists) {
         return NextResponse.json(
@@ -440,11 +552,11 @@ export async function POST(request: Request) {
         customerName: customer_name,
         customerEmail: customer_email,
         customerPhone: customer_phone,
-        serviceName: service.name,
+        serviceName: combinedServiceName,
         barberName: barber.name,
         date,
         time: normalizedTimeShort,
-        price: service.price,
+        price: totalPrice,
       });
 
       return NextResponse.json({ success: true, booking: newBooking });

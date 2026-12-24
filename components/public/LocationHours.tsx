@@ -55,7 +55,7 @@ export default function LocationHours() {
               {/* Direct Action Buttons */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-6">
                 <a
-                  href={`tel:${SHOP_INFO.phone}`}
+                  href={`tel:${SHOP_INFO.phone.replace(/\s+/g, "")}`}
                   className="inline-flex items-center justify-center gap-2 bg-charcoal-800 hover:bg-gold-500 hover:text-charcoal-950 text-beige-100 text-xs font-semibold py-3 px-4 rounded-xl border border-charcoal-700 hover:border-gold-500 transition-all active:scale-95 shadow-md"
                 >
                   <Phone className="w-4 h-4 text-gold-400" />
@@ -75,7 +75,15 @@ export default function LocationHours() {
 
               <div className="flex items-center gap-2 text-xs text-muted pt-4 border-t border-charcoal-750">
                 <Mail className="w-4 h-4 text-gold-500" />
-                <span>{SHOP_INFO.email}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    window.location.href = `mailto:${"charliehairstudio26"}@${"gmail.com"}`;
+                  }}
+                  className="hover:text-gold-400 transition-colors text-left"
+                >
+                  charliehairstudio26 [at] gmail [dot] com (Click to Email)
+                </button>
               </div>
             </div>
 
